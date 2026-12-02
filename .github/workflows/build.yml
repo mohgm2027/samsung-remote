@@ -20,7 +20,16 @@ jobs:
           rm -rf app/lib
           cp -r lib app/lib
           cp pubspec.yaml app/pubspec.yaml
-          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' app/android/app/src/main/AndroidManifest.xml
+          M=app/android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' $M
+          sed -i 's#android:label="[^"]*"#android:label="تليكومند سامسونج"#' $M
+      - name: App icon
+        run: |
+          convert -size 1024x1024 xc:'#1428A0' -fill white -draw "roundrectangle 322,142 702,882 80,80" -fill '#E53935' -draw "circle 512,262 512,322" -fill '#1428A0' -draw "circle 512,540 512,640" -fill white -draw "circle 512,540 512,570" -fill '#1428A0' -draw "roundrectangle 382,740 462,790 20,20" -draw "roundrectangle 562,740 642,790 20,20" icon.png || true
+          for s in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d=${s%%:*}; n=${s##*:}
+            convert icon.png -resize ${n}x${n} app/android/app/src/main/res/mipmap-$d/ic_launcher.png || true
+          done
       - name: Build
         working-directory: app
         run: |
