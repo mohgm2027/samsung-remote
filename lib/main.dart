@@ -22,19 +22,24 @@ class _RemoteState extends State<Remote> {
   final txt = TextEditingController();
   WebSocket? ws;
   String status = 'غير متصل';
+  String info = '';
   bool ok = false, scanning = false;
   String? token;
   SharedPreferences? p;
   int tab = 0;
   List<String> found = [];
+  Map<String, String> installed = {};
 
+  static const btnBg = Color(0xFF2A3345);
+
+  // الأول: كلمة البحث في أسماء تطبيقات التلفاز، والباقي: معرّفات احتياطية
   static const apps = {
-    'YouTube': '111299001912',
-    'Netflix': '3201907018807',
-    'Prime Video': '3201910019365',
-    'Disney+': '3201901017640',
-    'Spotify': '3201606009684',
-    'المتصفح': 'org.tizen.browser',
+    'YouTube': ['youtube', '111299001912'],
+    'Netflix': ['netflix', '3201907018807', '11101200001'],
+    'Prime Video': ['prime', '3201910019365', '3201512006785'],
+    'Disney+': ['disney', '3201901017640'],
+    'Spotify': ['spotify', '3201606009684'],
+    'المتصفح': ['internet', 'org.tizen.browser'],
   };
 
   @override
@@ -48,6 +53,25 @@ class _RemoteState extends State<Remote> {
       if (ip.text.isNotEmpty) connect();
     });
   }
+
+  Future<void> loadInfo(String host) async {
+    try {
+      final c = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+      final r = await (await c.getUrl(Uri.parse('http://$host:8001/api/v2/')))
+          .close();
+      final body = await utf8.decodeStream(r);
+      c.close();
+      final d = jsonDecode(body)['device'];
+      if (mounted) {
+        setState(() => info = '${d['modelName'] ?? ''}  •  ${d['name'] ?? ''}');
+      }
+    } catch (_) {}
+  }
+
+  void askApps() => send({
+        'method': 'ms.channel.emit',
+        'params': {'data': '', 'event': 'ed.installedApp.get', 'to': 'host'}
+      });
 
   Future<void> connect() async {
     ws?.close();
@@ -79,6 +103,21 @@ class _RemoteState extends State<Remote> {
               status = 'متصل ✓';
               if (tab == 0) tab = 1;
             });
+            loadInfo(host);
+            askApps();
+          } else if (j['event'] == 'ed.installedApp.get') {
+            final d = j['data'];
+            final l = d is Map ? d['data'] : d;
+            if (l is List) {
+              setState(() {
+                for (final a in l) {
+                  if (a is Map && a['appId'] != null) {
+                    installed[(a['name'] ?? a['appId']).toString()] =
+                        a['appId'].toString();
+                  }
+                }
+              });
+            }
           }
         } catch (_) {}
       }, onDone: () {
@@ -133,14 +172,48 @@ class _RemoteState extends State<Remote> {
     });
   }
 
-  void openApp(String id) => send({
+  void emitLaunch(String id, String type) => send({
         'method': 'ms.channel.emit',
         'params': {
           'event': 'ed.apps.launch',
           'to': 'host',
-          'data': {'action_type': 'DEEP_LINK', 'appId': id}
+          'data': {'action_type': type, 'appId': id}
         }
       });
+
+  List<String> idsFor(String key, List<String> fallback) {
+    final r = <String>[];
+    installed.forEach((n, id) {
+      if (n.toLowerCase().contains(key)) r.add(id);
+    });
+    return [...r, ...fallback.where((x) => !r.contains(x))];
+  }
+
+  Future<void> openApp(List<String> ids) async {
+    HapticFeedback.lightImpact();
+    String res = 'لم يتم الإرسال';
+    final host = ip.text.trim();
+    for (final id in ids) {
+      emitLaunch(id, 'DEEP_LINK');
+      try {
+        final c = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+        final r = await (await c
+                .postUrl(Uri.parse('http://$host:8001/api/v2/applications/$id')))
+            .close();
+        await r.drain();
+        c.close();
+        res = 'HTTP ${r.statusCode}';
+        if (r.statusCode == 200) break;
+        emitLaunch(id, 'NATIVE_LAUNCH');
+      } catch (e) {
+        res = 'تعذر الإرسال عبر REST';
+      }
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('$res  •  تطبيقات مكتشفة: ${installed.length}')));
+    }
+  }
 
   void typeText(String s) => send({
         'method': 'ms.remote.control',
@@ -157,23 +230,26 @@ class _RemoteState extends State<Remote> {
         child: SizedBox(
           width: w,
           height: 56,
-          child: FilledButton.tonal(
+          child: FilledButton(
             style: FilledButton.styleFrom(
-                backgroundColor: c ?? const Color(0xFF1C2330),
+                backgroundColor: c ?? btnBg,
+                foregroundColor: Colors.white,
                 shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(16))),
             onPressed: () => press(k),
             child: i != null
-                ? Icon(i)
+                ? Icon(i, size: 26, color: Colors.white)
                 : Text(t!,
                     style: const TextStyle(
-                        fontSize: 17, fontWeight: FontWeight.w600)),
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white)),
           ),
         ),
       );
 
-  Widget row(List<Widget> w) => Row(
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: w);
+  Widget row(List<Widget> w) =>
+      Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: w);
 
   Widget connTab() => ListView(padding: const EdgeInsets.all(16), children: [
         TextField(
@@ -190,7 +266,9 @@ class _RemoteState extends State<Remote> {
                   onPressed: connect, child: const Text('اتصال'))),
           const SizedBox(width: 8),
           Expanded(
-              child: FilledButton.tonal(
+              child: FilledButton(
+                  style: FilledButton.styleFrom(
+                      backgroundColor: btnBg, foregroundColor: Colors.white),
                   onPressed: scanning ? null : scan,
                   child: Text(scanning ? 'جاري البحث...' : 'بحث تلقائي'))),
         ]),
@@ -206,6 +284,10 @@ class _RemoteState extends State<Remote> {
               }),
         const SizedBox(height: 12),
         Center(child: Text(status)),
+        if (info.isNotEmpty)
+          Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Center(child: Text(info, textAlign: TextAlign.center))),
       ]);
 
   Widget remoteTab() => ListView(padding: const EdgeInsets.all(12), children: [
@@ -259,21 +341,40 @@ class _RemoteState extends State<Remote> {
         ]),
       ]);
 
-  Widget appsTab() => GridView.count(
-        padding: const EdgeInsets.all(12),
-        crossAxisCount: 2,
-        childAspectRatio: 2.4,
-        mainAxisSpacing: 10,
-        crossAxisSpacing: 10,
-        children: [
+  Widget appsTab() => ListView(padding: const EdgeInsets.all(12), children: [
+        Wrap(spacing: 10, runSpacing: 10, children: [
           for (final e in apps.entries)
-            FilledButton.tonal(
-                onPressed: () => openApp(e.value),
-                child: Text(e.key,
-                    style: const TextStyle(
-                        fontSize: 16, fontWeight: FontWeight.w600))),
-        ],
-      );
+            SizedBox(
+              width: 160,
+              height: 56,
+              child: FilledButton(
+                  style: FilledButton.styleFrom(
+                      backgroundColor: btnBg,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16))),
+                  onPressed: () => openApp(
+                      idsFor(e.value.first, e.value.sublist(1))),
+                  child: Text(e.key,
+                      style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white))),
+            ),
+        ]),
+        const SizedBox(height: 12),
+        ListTile(
+            leading: const Icon(Icons.refresh),
+            title: Text('كل تطبيقات التلفاز (${installed.length})'),
+            subtitle: const Text('اضغط لتحديث القائمة'),
+            onTap: askApps),
+        for (final e in installed.entries)
+          ListTile(
+              dense: true,
+              leading: const Icon(Icons.play_circle_outline),
+              title: Text(e.key),
+              onTap: () => openApp([e.value])),
+      ]);
 
   Widget kbTab() => ListView(padding: const EdgeInsets.all(16), children: [
         const Text('افتح حقل الكتابة في التلفاز ثم اكتب هنا',
@@ -292,7 +393,9 @@ class _RemoteState extends State<Remote> {
                   child: const Text('OK / بحث'))),
           const SizedBox(width: 8),
           Expanded(
-              child: FilledButton.tonal(
+              child: FilledButton(
+                  style: FilledButton.styleFrom(
+                      backgroundColor: btnBg, foregroundColor: Colors.white),
                   onPressed: () {
                     txt.clear();
                     typeText('');
