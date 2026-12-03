@@ -1,3 +1,4 @@
+ 
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -19,6 +20,7 @@ class Remote extends StatefulWidget {
 
 class _RemoteState extends State<Remote> {
   final ip = TextEditingController();
+  final macCtl = TextEditingController();
   final txt = TextEditingController();
   WebSocket? ws;
   String status = 'غير متصل';
@@ -32,7 +34,6 @@ class _RemoteState extends State<Remote> {
 
   static const btnBg = Color(0xFF2A3345);
 
-  // الأول: كلمة البحث في أسماء تطبيقات التلفاز، والباقي: معرّفات احتياطية
   static const apps = {
     'YouTube': ['youtube', '111299001912'],
     'Netflix': ['netflix', '3201907018807', '11101200001'],
@@ -48,10 +49,17 @@ class _RemoteState extends State<Remote> {
     SharedPreferences.getInstance().then((x) {
       p = x;
       ip.text = x.getString('ip') ?? '';
+      macCtl.text = x.getString('mac') ?? '';
       token = x.getString('token');
       setState(() {});
       if (ip.text.isNotEmpty) connect();
     });
+  }
+
+  void snack(String t) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+    }
   }
 
   Future<void> loadInfo(String host) async {
@@ -63,7 +71,14 @@ class _RemoteState extends State<Remote> {
       c.close();
       final d = jsonDecode(body)['device'];
       if (mounted) {
-        setState(() => info = '${d['modelName'] ?? ''}  •  ${d['name'] ?? ''}');
+        setState(() {
+          info = '${d['modelName'] ?? ''}  •  ${d['name'] ?? ''}';
+          final m = d['wifiMac'];
+          if (m != null && macCtl.text.trim().isEmpty) {
+            macCtl.text = m.toString();
+            p?.setString('mac', macCtl.text);
+          }
+        });
       }
     } catch (_) {}
   }
@@ -128,6 +143,46 @@ class _RemoteState extends State<Remote> {
       });
     } catch (e) {
       setState(() => status = 'فشل الاتصال، تأكد من العنوان والشبكة');
+    }
+  }
+
+  Future<void> wake() async {
+    HapticFeedback.mediumImpact();
+    final m = macCtl.text.trim();
+    List<int> b;
+    try {
+      b = m.split(RegExp('[:-]')).map((x) => int.parse(x, radix: 16)).toList();
+      if (b.length != 6) throw 'bad';
+    } catch (_) {
+      snack('عنوان MAC غير صحيح. اتصل بالتلفاز وهو مشغّل مرة واحدة ليُحفظ');
+      return;
+    }
+    p?.setString('mac', m);
+    final pkt = <int>[...List.filled(6, 255), for (var i = 0; i < 16; i++) ...b];
+    final host = ip.text.trim();
+    final targets = ['255.255.255.255'];
+    if (host.contains('.')) {
+      targets.add('${host.substring(0, host.lastIndexOf('.'))}.255');
+    }
+    try {
+      final s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      s.broadcastEnabled = true;
+      for (final t in targets) {
+        for (final port in [9, 7]) {
+          s.send(pkt, InternetAddress(t), port);
+        }
+      }
+      await Future.delayed(const Duration(milliseconds: 200));
+      s.close();
+    } catch (e) {
+      snack('تعذر إرسال أمر التشغيل');
+      return;
+    }
+    snack('تم إرسال أمر التشغيل، انتظر قليلاً...');
+    for (var i = 0; i < 6 && !ok; i++) {
+      await Future.delayed(const Duration(seconds: 5));
+      if (!mounted || ok) break;
+      await connect();
     }
   }
 
@@ -209,10 +264,7 @@ class _RemoteState extends State<Remote> {
         res = 'تعذر الإرسال عبر REST';
       }
     }
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('$res  •  تطبيقات مكتشفة: ${installed.length}')));
-    }
+    snack('$res  •  تطبيقات مكتشفة: ${installed.length}');
   }
 
   void typeText(String s) => send({
@@ -224,7 +276,7 @@ class _RemoteState extends State<Remote> {
         }
       });
 
-  Widget kb(String k, {IconData? i, String? t, Color? c, double w = 76}) =>
+  Widget btn(VoidCallback f, {IconData? i, String? t, Color? c, double w = 76}) =>
       Padding(
         padding: const EdgeInsets.all(5),
         child: SizedBox(
@@ -236,7 +288,7 @@ class _RemoteState extends State<Remote> {
                 foregroundColor: Colors.white,
                 shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(16))),
-            onPressed: () => press(k),
+            onPressed: f,
             child: i != null
                 ? Icon(i, size: 26, color: Colors.white)
                 : Text(t!,
@@ -248,6 +300,9 @@ class _RemoteState extends State<Remote> {
         ),
       );
 
+  Widget kb(String k, {IconData? i, String? t, Color? c, double w = 76}) =>
+      btn(() => press(k), i: i, t: t, c: c, w: w);
+
   Widget row(List<Widget> w) =>
       Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: w);
 
@@ -258,6 +313,14 @@ class _RemoteState extends State<Remote> {
             decoration: const InputDecoration(
                 labelText: 'عنوان IP للتلفاز',
                 hintText: '192.168.1.20',
+                border: OutlineInputBorder())),
+        const SizedBox(height: 12),
+        TextField(
+            controller: macCtl,
+            onChanged: (v) => p?.setString('mac', v),
+            decoration: const InputDecoration(
+                labelText: 'عنوان MAC (لتشغيل التلفاز)',
+                hintText: 'AA:BB:CC:DD:EE:FF',
                 border: OutlineInputBorder())),
         const SizedBox(height: 12),
         Row(children: [
@@ -292,6 +355,7 @@ class _RemoteState extends State<Remote> {
 
   Widget remoteTab() => ListView(padding: const EdgeInsets.all(12), children: [
         row([
+          btn(wake, t: 'تشغيل', c: Colors.green.shade700),
           kb('KEY_POWER', i: Icons.power_settings_new, c: Colors.red.shade700),
           kb('KEY_SOURCE', i: Icons.input),
           kb('KEY_MUTE', i: Icons.volume_off),
@@ -353,8 +417,8 @@ class _RemoteState extends State<Remote> {
                       foregroundColor: Colors.white,
                       shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(16))),
-                  onPressed: () => openApp(
-                      idsFor(e.value.first, e.value.sublist(1))),
+                  onPressed: () =>
+                      openApp(idsFor(e.value.first, e.value.sublist(1))),
                   child: Text(e.key,
                       style: const TextStyle(
                           fontSize: 17,
