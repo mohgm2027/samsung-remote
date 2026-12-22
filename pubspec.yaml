@@ -8,5 +8,6 @@ dependencies:
   flutter:
     sdk: flutter
   shared_preferences: ^2.2.0
+  speech_to_text: ^7.0.0
 flutter:
   uses-material-design: true
