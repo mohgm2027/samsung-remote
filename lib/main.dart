@@ -1,9 +1,10 @@
- 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:speech_to_text/speech_to_text.dart';
 
 void main() => runApp(MaterialApp(
     debugShowCheckedModeBanner: false,
@@ -22,13 +23,19 @@ class _RemoteState extends State<Remote> {
   final ip = TextEditingController();
   final macCtl = TextEditingController();
   final txt = TextEditingController();
+  final stt = SpeechToText();
   WebSocket? ws;
+  Timer? rep;
   String status = 'غير متصل';
   String info = '';
-  bool ok = false, scanning = false;
+  String voiceLang = 'ar_SA';
+  bool ok = false, scanning = false, listening = false, sttReady = false;
+  bool autoListen = false;
   String? token;
   SharedPreferences? p;
   int tab = 0;
+  int _last = 0;
+  double mx = 0, my = 0;
   List<String> found = [];
   Map<String, String> installed = {};
 
@@ -43,6 +50,15 @@ class _RemoteState extends State<Remote> {
     'المتصفح': ['internet', 'org.tizen.browser'],
   };
 
+  static const voiceApps = {
+    'youtube': ['youtube', 'يوتيوب', 'يوتوب'],
+    'netflix': ['netflix', 'نتفليكس', 'نيتفليكس'],
+    'prime': ['prime', 'برايم'],
+    'disney': ['disney', 'ديزني'],
+    'spotify': ['spotify', 'سبوتيفاي'],
+    'internet': ['متصفح', 'browser', 'navigateur'],
+  };
+
   @override
   void initState() {
     super.initState();
@@ -50,10 +66,20 @@ class _RemoteState extends State<Remote> {
       p = x;
       ip.text = x.getString('ip') ?? '';
       macCtl.text = x.getString('mac') ?? '';
+      voiceLang = x.getString('lang') ?? 'ar_SA';
+      autoListen = x.getBool('auto') ?? false;
       token = x.getString('token');
       setState(() {});
       if (ip.text.isNotEmpty) connect();
+      if (autoListen) Future.delayed(const Duration(seconds: 1), listen);
     });
+  }
+
+  @override
+  void dispose() {
+    rep?.cancel();
+    stt.stop();
+    super.dispose();
   }
 
   void snack(String t) {
@@ -227,6 +253,24 @@ class _RemoteState extends State<Remote> {
     });
   }
 
+  void move(double dx, double dy) {
+    mx += dx * 2;
+    my += dy * 2;
+    final n = DateTime.now().millisecondsSinceEpoch;
+    if (n - _last < 40) return;
+    _last = n;
+    send({
+      'method': 'ms.remote.control',
+      'params': {
+        'Cmd': 'Move',
+        'Position': {'x': mx.round(), 'y': my.round(), 'Time': '0'},
+        'TypeOfRemote': 'ProcessMouseDevice'
+      }
+    });
+    mx = 0;
+    my = 0;
+  }
+
   void emitLaunch(String id, String type) => send({
         'method': 'ms.channel.emit',
         'params': {
@@ -276,32 +320,158 @@ class _RemoteState extends State<Remote> {
         }
       });
 
-  Widget btn(VoidCallback f, {IconData? i, String? t, Color? c, double w = 76}) =>
-      Padding(
-        padding: const EdgeInsets.all(5),
-        child: SizedBox(
-          width: w,
-          height: 56,
-          child: FilledButton(
-            style: FilledButton.styleFrom(
-                backgroundColor: c ?? btnBg,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16))),
-            onPressed: f,
-            child: i != null
-                ? Icon(i, size: 26, color: Colors.white)
-                : Text(t!,
-                    style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white)),
-          ),
-        ),
-      );
+  // ---------- الأوامر الصوتية ----------
+  String norm(String s) {
+    const ar = '٠١٢٣٤٥٦٧٨٩';
+    var r = s.toLowerCase();
+    for (var i = 0; i < 10; i++) {
+      r = r.replaceAll(ar[i], '$i');
+    }
+    return r;
+  }
 
-  Widget kb(String k, {IconData? i, String? t, Color? c, double w = 76}) =>
-      btn(() => press(k), i: i, t: t, c: c, w: w);
+  bool has(String s, List<String> w) => w.any(s.contains);
+
+  Future<String> handleVoice(String raw) async {
+    final s = norm(raw);
+    final n = int.tryParse(RegExp(r'\d+').firstMatch(s)?.group(0) ?? '');
+    for (final e in voiceApps.entries) {
+      if (has(s, e.value)) {
+        final a = apps.values.firstWhere((v) => v.first == e.key);
+        openApp(idsFor(a.first, a.sublist(1)));
+        return 'فتح ${e.value.first}';
+      }
+    }
+    if (has(s, ['كتم', 'mute', 'muet', 'صامت'])) {
+      press('KEY_MUTE');
+      return 'كتم الصوت';
+    }
+    if (has(s, ['صوت', 'volume', 'son'])) {
+      final up = has(s, ['ارفع', 'زد', 'زيد', 'volume up', 'monte', 'plus']);
+      final down = has(s, ['اخفض', 'خفض', 'انقص', 'نقص', 'baisse', 'moins', 'down']);
+      if (up || down) {
+        for (var i = 0; i < (n ?? 1).clamp(1, 20); i++) {
+          press(up ? 'KEY_VOLUP' : 'KEY_VOLDOWN');
+          await Future.delayed(const Duration(milliseconds: 150));
+        }
+        return up ? 'رفع الصوت' : 'خفض الصوت';
+      }
+    }
+    if (has(s, ['قناة', 'القناة', 'channel', 'chaine', 'chaîne'])) {
+      if (n != null) {
+        for (final d in n.toString().split('')) {
+          press('KEY_$d');
+          await Future.delayed(const Duration(milliseconds: 250));
+        }
+        press('KEY_ENTER');
+        return 'القناة $n';
+      }
+      if (has(s, ['التالية', 'next', 'suivante'])) {
+        press('KEY_CHUP');
+        return 'القناة التالية';
+      }
+      if (has(s, ['السابقة', 'previous', 'précédente'])) {
+        press('KEY_CHDOWN');
+        return 'القناة السابقة';
+      }
+    }
+    if (has(s, ['شغل التلفاز', 'شغل التلفزيون', 'اشعل', 'allume', 'turn on'])) {
+      wake();
+      return 'تشغيل التلفاز';
+    }
+    if (has(s, ['اطفئ', 'أطفئ', 'اطفي', 'أطفي', 'اغلق', 'أغلق', 'éteins', 'eteins', 'turn off', 'power off'])) {
+      press('KEY_POWER');
+      return 'إطفاء التلفاز';
+    }
+    final keys = {
+      'KEY_HOME': ['الرئيسية', 'home', 'accueil'],
+      'KEY_RETURN': ['رجوع', 'ارجع', 'back', 'retour'],
+      'KEY_ENTER': ['موافق', 'تأكيد', 'okay', 'ok', 'valide'],
+      'KEY_UP': ['فوق', 'haut', 'up'],
+      'KEY_DOWN': ['تحت', 'bas', 'down'],
+      'KEY_LEFT': ['يسار', 'gauche', 'left'],
+      'KEY_RIGHT': ['يمين', 'droite', 'right'],
+    };
+    for (final e in keys.entries) {
+      if (has(s, e.value)) {
+        press(e.key);
+        return e.value.first;
+      }
+    }
+    return 'لم أفهم: $raw';
+  }
+
+  Future<void> listen() async {
+    if (listening) {
+      await stt.stop();
+      if (mounted) setState(() => listening = false);
+      return;
+    }
+    if (!sttReady) {
+      sttReady = await stt.initialize(onStatus: (s) {
+        if ((s == 'done' || s == 'notListening') && mounted) {
+          setState(() => listening = false);
+        }
+      }, onError: (e) {
+        if (mounted) setState(() => listening = false);
+      });
+    }
+    if (!sttReady) {
+      snack('الميكروفون غير متاح، فعّل إذن الميكروفون للتطبيق');
+      return;
+    }
+    setState(() => listening = true);
+    var done = false;
+    await stt.listen(
+        localeId: voiceLang,
+        onResult: (r) async {
+          if (r.finalResult && !done) {
+            done = true;
+            snack(await handleVoice(r.recognizedWords));
+          }
+        });
+  }
+
+  // ---------- الواجهة ----------
+  Widget btn(VoidCallback f,
+      {IconData? i, String? t, Color? c, double w = 70, String? rk}) {
+    final b = Padding(
+      padding: const EdgeInsets.all(5),
+      child: SizedBox(
+        width: w,
+        height: 56,
+        child: FilledButton(
+          style: FilledButton.styleFrom(
+              backgroundColor: c ?? btnBg,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16))),
+          onPressed: f,
+          child: i != null
+              ? Icon(i, size: 26, color: Colors.white)
+              : Text(t!,
+                  style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.white)),
+        ),
+      ),
+    );
+    if (rk == null) return b;
+    return GestureDetector(
+        onLongPressStart: (_) {
+          rep?.cancel();
+          rep = Timer.periodic(
+              const Duration(milliseconds: 170), (_) => press(rk));
+        },
+        onLongPressEnd: (_) => rep?.cancel(),
+        onLongPressCancel: () => rep?.cancel(),
+        child: b);
+  }
+
+  Widget kb(String k,
+          {IconData? i, String? t, Color? c, double w = 70, bool r = false}) =>
+      btn(() => press(k), i: i, t: t, c: c, w: w, rk: r ? k : null);
 
   Widget row(List<Widget> w) =>
       Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: w);
@@ -345,12 +515,35 @@ class _RemoteState extends State<Remote> {
                 ip.text = h;
                 connect();
               }),
-        const SizedBox(height: 12),
+        const SizedBox(height: 8),
         Center(child: Text(status)),
         if (info.isNotEmpty)
           Padding(
               padding: const EdgeInsets.only(top: 8),
               child: Center(child: Text(info, textAlign: TextAlign.center))),
+        const Divider(height: 32),
+        Row(children: [
+          const Text('لغة الأوامر الصوتية:  '),
+          DropdownButton<String>(
+              value: voiceLang,
+              items: const [
+                DropdownMenuItem(value: 'ar_SA', child: Text('العربية')),
+                DropdownMenuItem(value: 'fr_FR', child: Text('Français')),
+                DropdownMenuItem(value: 'en_US', child: Text('English')),
+              ],
+              onChanged: (v) {
+                setState(() => voiceLang = v!);
+                p?.setString('lang', v!);
+              }),
+        ]),
+        SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('الاستماع تلقائياً عند فتح التطبيق'),
+            value: autoListen,
+            onChanged: (v) {
+              setState(() => autoListen = v);
+              p?.setBool('auto', v);
+            }),
       ]);
 
   Widget remoteTab() => ListView(padding: const EdgeInsets.all(12), children: [
@@ -363,13 +556,13 @@ class _RemoteState extends State<Remote> {
         const SizedBox(height: 10),
         Center(
             child: Column(children: [
-          kb('KEY_UP', i: Icons.keyboard_arrow_up),
+          kb('KEY_UP', i: Icons.keyboard_arrow_up, r: true),
           Row(mainAxisSize: MainAxisSize.min, children: [
-            kb('KEY_LEFT', i: Icons.keyboard_arrow_left),
+            kb('KEY_LEFT', i: Icons.keyboard_arrow_left, r: true),
             kb('KEY_ENTER', t: 'OK', c: const Color(0xFF1E88E5)),
-            kb('KEY_RIGHT', i: Icons.keyboard_arrow_right),
+            kb('KEY_RIGHT', i: Icons.keyboard_arrow_right, r: true),
           ]),
-          kb('KEY_DOWN', i: Icons.keyboard_arrow_down),
+          kb('KEY_DOWN', i: Icons.keyboard_arrow_down, r: true),
         ])),
         row([
           kb('KEY_RETURN', i: Icons.arrow_back),
@@ -380,13 +573,13 @@ class _RemoteState extends State<Remote> {
         row([
           Column(children: [
             const Text('الصوت'),
-            kb('KEY_VOLUP', i: Icons.add),
-            kb('KEY_VOLDOWN', i: Icons.remove),
+            kb('KEY_VOLUP', i: Icons.add, r: true),
+            kb('KEY_VOLDOWN', i: Icons.remove, r: true),
           ]),
           Column(children: [
             const Text('القنوات'),
-            kb('KEY_CHUP', i: Icons.add),
-            kb('KEY_CHDOWN', i: Icons.remove),
+            kb('KEY_CHUP', i: Icons.add, r: true),
+            kb('KEY_CHDOWN', i: Icons.remove, r: true),
           ]),
         ]),
       ]);
@@ -403,6 +596,44 @@ class _RemoteState extends State<Remote> {
           kb('KEY_0', t: '0'),
           kb('KEY_ENTER', t: 'OK'),
         ]),
+        const Divider(height: 28),
+        row([
+          kb('KEY_RED', t: '●', c: Colors.red.shade700),
+          kb('KEY_GREEN', t: '●', c: Colors.green.shade700),
+          kb('KEY_YELLOW', t: '●', c: Colors.amber.shade700),
+          kb('KEY_CYAN', t: '●', c: Colors.blue.shade700),
+        ]),
+        row([
+          kb('KEY_REWIND', i: Icons.fast_rewind),
+          kb('KEY_PLAY', i: Icons.play_arrow),
+          kb('KEY_PAUSE', i: Icons.pause),
+          kb('KEY_FF', i: Icons.fast_forward),
+        ]),
+        row([kb('KEY_STOP', i: Icons.stop)]),
+      ]);
+
+  Widget padTab() => Column(children: [
+        Expanded(
+            child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: GestureDetector(
+                    onPanUpdate: (d) => move(d.delta.dx, d.delta.dy),
+                    onTap: () => press('KEY_ENTER'),
+                    child: Container(
+                        width: double.infinity,
+                        decoration: BoxDecoration(
+                            color: const Color(0xFF1C2330),
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(color: Colors.white24)),
+                        child: const Center(
+                            child: Text('حرّك إصبعك هنا\nاضغط للنقر',
+                                textAlign: TextAlign.center)))))),
+        row([
+          kb('KEY_RETURN', i: Icons.arrow_back),
+          kb('KEY_HOME', i: Icons.home),
+          kb('KEY_ENTER', t: 'OK'),
+        ]),
+        const SizedBox(height: 8),
       ]);
 
   Widget appsTab() => ListView(padding: const EdgeInsets.all(12), children: [
@@ -470,11 +701,23 @@ class _RemoteState extends State<Remote> {
 
   @override
   Widget build(BuildContext context) {
-    final pages = [connTab(), remoteTab(), numsTab(), appsTab(), kbTab()];
+    final pages = [
+      connTab(),
+      remoteTab(),
+      numsTab(),
+      padTab(),
+      appsTab(),
+      kbTab()
+    ];
     return Scaffold(
       appBar: AppBar(title: const Text('تليكومند سامسونج'), actions: [
+        IconButton(
+            tooltip: 'أوامر صوتية',
+            icon: Icon(listening ? Icons.mic : Icons.mic_none,
+                color: listening ? Colors.red : null),
+            onPressed: listen),
         Padding(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.fromLTRB(4, 16, 16, 16),
             child: Icon(Icons.circle,
                 size: 14, color: ok ? Colors.green : Colors.red)),
       ]),
@@ -486,6 +729,7 @@ class _RemoteState extends State<Remote> {
           NavigationDestination(icon: Icon(Icons.wifi), label: 'اتصال'),
           NavigationDestination(icon: Icon(Icons.gamepad), label: 'تحكم'),
           NavigationDestination(icon: Icon(Icons.dialpad), label: 'أرقام'),
+          NavigationDestination(icon: Icon(Icons.touch_app), label: 'لمس'),
           NavigationDestination(icon: Icon(Icons.apps), label: 'تطبيقات'),
           NavigationDestination(icon: Icon(Icons.keyboard), label: 'كتابة'),
         ],
